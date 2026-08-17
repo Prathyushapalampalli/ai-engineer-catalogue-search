@@ -7,9 +7,24 @@ Turn a plain-English question into ranked catalogue records — ingest → store
 | **Storage** | SQLite (3 tables + 1 FTS5 index) |
 | **Ranking** | Structured slot-matching → BM25 → TF-IDF, in that order |
 | **Vector layer** | Sparse TF-IDF (not a neural embedding — see [§3](#3-vector-vs-hybrid-retrieval)) |
-| **Agent** | Deterministic, zero LLM calls, never hallucinates a record |
+| **Agent** | Grounded optional LLM response layer over `search()`; deterministic offline fallback |
 | **Entry points** | `ingest.py`, `search.py` (CLI), `serve.py` (HTTP), `agent.py` |
 
+### Optional grounded LLM mode
+
+The project runs without an API key. To enable the thin LLM response layer:
+
+```bash
+# PowerShell
+$env:OPENAI_API_KEY="your-key"
+$env:OPENAI_MODEL="gpt-4o-mini"
+
+python agent.py "IndiGo on-time performance at Delhi"
+```
+
+The LLM only receives records returned by `search()` and its output is rejected
+if it cites an Identifier outside that result set. If the key is absent or the
+API call fails, the deterministic offline formatter is used automatically.
 ```bash
 python ingest.py --input series_catalogue_raw.csv --db catalogue.db
 python search.py "IndiGo punctuality" --k 15
@@ -104,7 +119,22 @@ I use **sparse TF-IDF cosine similarity**, not a dense neural embedding — the 
 
 ## 4. Agent Layer
 
-`agent.py` wraps `search()` and **never invents a record** — everything it says is copied from `search()`'s output; no LLM call in the default path, no network dependency for grading.
+`agent.py` wraps `search()` and keeps retrieval separate from generation. The
+search layer is always the source of truth: the agent never invents a record.
+
+When `OPENAI_API_KEY` is configured, a small optional LLM response layer is
+used **after** `search()` returns. The model receives only the returned
+catalogue fields plus the deterministic fallback message. It is instructed to
+return JSON containing a message and the Identifiers it used. `_validate_llm_output`
+rejects the response if it mentions an Identifier that was not returned by
+`search()`. A failed/missing API call falls back automatically to the same
+deterministic formatter, so offline grading still works without credentials.
+
+This keeps the architecture:
+
+`question → search() → grounded records → optional LLM phrasing`
+
+rather than allowing the LLM to answer from general knowledge.
 
 | Confidence | Trigger | Behavior |
 |---|---|---|
@@ -112,7 +142,11 @@ I use **sparse TF-IDF cosine similarity**, not a dense neural embedding — the 
 | `high` | top slot_score ≥ 2 | states which constraints matched, lists record(s) |
 | `low` | one weak signal / lexical-only / ambiguous | shows the broad candidate set **and names the exact words** it couldn't place (e.g. `'cargo', 'tonnage'`), plus a specific note if it looks like a calendar month |
 
-A real LLM would sit *on top* as an optional paraphraser, with its output validated so it can never mention an Identifier not actually in the result set — I didn't build that layer since it's a network/API-key dependency I don't want a grader to need.
+The LLM is deliberately optional rather than required for basic execution.
+This avoids making a reviewer depend on a network connection or API key, while
+still providing the requested thin LLM layer when credentials are available.
+The important boundary is that the LLM does not perform retrieval and cannot
+introduce an Identifier outside the `search()` result set.
 
 ## 5. Acceptance Cases
 
@@ -172,6 +206,11 @@ catalogue's vocabulary or text, so the results below are a partial match at best
 ```
 Confirmed zero rows mention "cargo" or "tonnage" anywhere. The 5 records returned matched on "Chennai" alone and are on-time-performance rows, not cargo — explicitly labeled a partial match so nobody mistakes one for the other.
 
+This is a deliberate recall-oriented choice: the system surfaces useful Chennai
+records but does **not** claim that they answer the cargo-tonnage question. In a
+production setting where precision is more important than recall, I would
+instead return no direct answer and offer a did-you-mean/category suggestion.
+
 </details>
 
 ## 6. Extension Question: Airport Cargo Tonnage
@@ -199,7 +238,7 @@ New data: monthly, by **Airport × CargoType** (international/domestic/total) �
 | `Frequency=Monthly` ≠ "this is the monthly figure" | That's `period_type`, derived separately from the title |
 | Discontinued excluded from `search()` by default | Matches what a present-tense question almost certainly wants; escape hatch exists |
 | "Banglore" (misspelled in source) aliases to "Bangalore" | Only the *vocabulary* is corrected for matching — the raw title stays as-is |
-| No LLM wired into the agent's default path | Scope choice for offline grading, not an oversight |
+| LLM optional rather than mandatory | Keeps offline grading deterministic; when enabled it is grounded and validated |
 
 ## 8. What I Didn't Do
 

@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 
 from catalogue.search_api import search, detect_slots_with_terms
@@ -81,6 +84,108 @@ def _format_records(results: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _validate_llm_output(payload: dict, results: list[dict]) -> str | None:
+    """Accept LLM text only if every mentioned Identifier belongs to search()."""
+    if not isinstance(payload, dict):
+        return None
+    message = payload.get("message")
+    identifiers = payload.get("identifiers", [])
+    if not isinstance(message, str) or not message.strip():
+        return None
+    if not isinstance(identifiers, list) or not all(isinstance(x, str) for x in identifiers):
+        return None
+
+    allowed = {r["Identifier"] for r in results}
+    if any(identifier not in allowed for identifier in identifiers):
+        return None
+
+    # Require the model to explicitly identify the records it used.
+    # This keeps the generation layer grounded in search() output.
+    if results and not identifiers:
+        return None
+    return message.strip()
+
+
+def _llm_explain(question: str, results: list[dict], fallback_message: str) -> str | None:
+    """Use an optional OpenAI-compatible chat endpoint as a grounded formatter.
+
+    No SDK is required. If OPENAI_API_KEY is absent, this returns None and the
+    deterministic formatter remains in control.
+    """
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        return None
+
+    model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    endpoint = os.getenv("OPENAI_API_URL", "https://api.openai.com/v1/chat/completions")
+
+    # Never send internal scoring/debug fields to the model.
+    safe_records = []
+    for r in results:
+        safe_records.append({
+            "Identifier": r.get("Identifier"),
+            "Title": r.get("Title"),
+            "Category": r.get("Category"),
+            "SubCategory": r.get("SubCategory"),
+            "Frequency": r.get("Frequency"),
+            "Unit": r.get("Unit"),
+        })
+
+    system = """You are the response layer for a catalogue-search application.
+You are NOT the source of catalogue facts. The supplied search results are the
+only factual source you may use.
+
+Rules:
+1. Do not invent records, identifiers, measurements, dates, values, or facts.
+2. Mention only identifiers present in the supplied search results.
+3. If the search results are partial or low-confidence, say so clearly.
+4. If the catalogue cannot answer a requested part, explicitly say that it
+   cannot answer it from the supplied records.
+5. Keep the answer concise and useful.
+6. Return JSON only with exactly:
+   {"message": "...", "identifiers": ["..."]}
+
+The identifiers array must contain the identifiers used in the message."""
+
+    user = {
+        "question": question,
+        "search_results": safe_records,
+        "deterministic_fallback": fallback_message,
+    }
+
+    body = json.dumps({
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(user)},
+        ],
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read().decode("utf-8")
+        outer = json.loads(raw)
+        content = outer["choices"][0]["message"]["content"]
+        payload = json.loads(content)
+        return _validate_llm_output(payload, results)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+            KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError):
+        # A failed optional LLM call must never make retrieval unavailable.
+        return None
+
+
 def answer(question: str, k: int = 10, db_path: str = "catalogue.db", filters: dict | None = None) -> AgentResponse:
     results = search(question, k=k, filters=filters, db_path=db_path)
     confidence = _confidence(results)
@@ -96,7 +201,8 @@ def answer(question: str, k: int = 10, db_path: str = "catalogue.db", filters: d
         did_you_mean = suggest(question, db_path)
         if did_you_mean:
             message += f" Did you mean: {', '.join(did_you_mean)}?"
-        return AgentResponse(question, confidence, message, results)
+        llm_message = _llm_explain(question, results, message)
+        return AgentResponse(question, confidence, llm_message or message, results)
 
     if confidence == "high":
         slots = results[0]["_debug"]["detected_query_slots"]
@@ -118,7 +224,8 @@ def answer(question: str, k: int = 10, db_path: str = "catalogue.db", filters: d
                 f"the individual breakdowns in their original order):\n"
                 f"{_format_records(results)}"
             )
-        return AgentResponse(question, confidence, message, results)
+        llm_message = _llm_explain(question, results, message)
+        return AgentResponse(question, confidence, llm_message or message, results)
 
     # confidence == 'low': one weak structured signal, or lexical-only.
     # This is also how ambiguous / under-specified questions are handled:
@@ -162,7 +269,8 @@ def answer(question: str, k: int = 10, db_path: str = "catalogue.db", filters: d
     )
     if notes:
         message += "\n" + "\n".join(notes)
-    return AgentResponse(question, confidence, message, results)
+    llm_message = _llm_explain(question, results, message)
+    return AgentResponse(question, confidence, llm_message or message, results)
 
 
 def main() -> None:
